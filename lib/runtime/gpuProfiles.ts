@@ -19,8 +19,13 @@ export type GpuProfile = {
   p90WaitSec: number;
   /** Fixed per-cluster-job cost: python start, model load, encoder precompute. */
   startupSec: number;
-  /** Marginal cost per minute of audio. */
+  /** Marginal cost per minute of audio with the concurrent batched decoder
+   *  (manifest concurrency 8) — what a batch actually costs today. */
   secPerAudioMinute: number;
+  /** Marginal cost if the batch degrades to sequential decode. Walltime
+   *  requests budget with THIS rate: a run that loses concurrency (capture
+   *  fallback, single item) must still finish inside its walltime. */
+  sequentialSecPerAudioMinute: number;
   note: string;
 };
 
@@ -35,12 +40,16 @@ export const GPU_PROFILES: Record<GpuProfileId, GpuProfile> = {
     medianWaitSec: 12,
     p90WaitSec: 31,
     // Measured on job 50905493 (fp32): 165s elapsed for one 3.13-minute song,
-    // of which generate() was 89.6s → 75s fixed, 29s/audio-minute. 2080s now
-    // run precision=fp16 (fast on Turing), so treat these as an upper bound
-    // and recalibrate from the next measured batch.
+    // of which generate() was 89.6s → 75s fixed, 29s/audio-minute. 2080s run
+    // fp32 (bf16 auto-falls back; fp16's numerics were never validated on this
+    // model, which is why upstream reverted the automatic fp16 fallback).
     startupSec: 75,
-    secPerAudioMinute: 29,
-    note: "Almost always free. Runs fp16 — slower than the bf16 cards, but you start now.",
+    // Concurrent rate measured 2026-08-16 on the heterogeneous 8-song set
+    // (defrag-hetero: 467s for 25 audio-min incl. startup); sequential rate is
+    // the long-standing fp32 calibration and still bounds walltime.
+    secPerAudioMinute: 16,
+    sequentialSecPerAudioMinute: 29,
+    note: "Almost always free. Runs fp32 — slower than the bf16 cards, but you start now.",
   },
   bf16: {
     id: "bf16",
@@ -58,7 +67,9 @@ export const GPU_PROFILES: Record<GpuProfileId, GpuProfile> = {
     // benchmarks, and secPerAudioMinute is corroborated by the token rates —
     // fast-start's measured 29 divided by the 384/159 tok/s ratio gives 12.
     startupSec: 25,
-    secPerAudioMinute: 12,
+    // Concurrent rate from defrag-a5000 (208.8s for ~25 audio-min).
+    secPerAudioMinute: 8,
+    sequentialSecPerAudioMinute: 12,
     note: "Roughly 3x the throughput. Best when queueing a lot of songs.",
   },
   auto: {
@@ -78,7 +89,8 @@ export const GPU_PROFILES: Record<GpuProfileId, GpuProfile> = {
     // so it is the midpoint of the two above rather than a measurement of its
     // own. The old pair mixed bf16's startup with the 2080's per-minute rate.
     startupSec: 50,
-    secPerAudioMinute: 20,
+    secPerAudioMinute: 12,
+    sequentialSecPerAudioMinute: 20,
     note: "Takes a bf16 card when one is genuinely free, otherwise a 2080.",
   },
 };
@@ -90,6 +102,9 @@ export const GPU_PROFILES: Record<GpuProfileId, GpuProfile> = {
 export const AVOIDED_GRES = new Set(["5000_ada", "6000_ada_generation"]);
 
 export const DEFAULT_GPU_PROFILE: GpuProfileId = "fast-start";
+
+/** Songs per Slurm batch (also capped by maxBatchAudioMinutes at enqueue). */
+export const DCC_BATCH_SIZE = 8;
 
 /**
  * The whole cost model, in one line:
@@ -107,7 +122,7 @@ export const DEFAULT_GPU_PROFILE: GpuProfileId = "fast-start";
 export function estimateSeconds(
   profile: GpuProfile,
   audioDurationsMs: number[],
-  batchSize = 8,
+  batchSize = DCC_BATCH_SIZE,
   waitSec: number = profile.medianWaitSec,
 ): number {
   if (audioDurationsMs.length === 0) return 0;
@@ -131,7 +146,10 @@ const WALLTIME_MARGIN = 1.6;
  * one that claims 45.
  */
 export function walltimeSecFor(profile: GpuProfile, audioDurationsMs: number[]): number {
-  const compute = estimateSeconds(profile, audioDurationsMs, audioDurationsMs.length || 1, 0);
+  // Budget at the sequential rate: concurrency can silently degrade (capture
+  // fallback, one-item batches) and the job must still fit its walltime.
+  const totalMinutes = audioDurationsMs.reduce((sum, ms) => sum + ms / 60_000, 0);
+  const compute = profile.startupSec + totalMinutes * profile.sequentialSecPerAudioMinute;
   return Math.min(
     MAX_WALLTIME_SEC,
     Math.max(MIN_WALLTIME_SEC, Math.ceil(compute * WALLTIME_MARGIN)),
@@ -146,7 +164,7 @@ export function walltimeSecFor(profile: GpuProfile, audioDurationsMs: number[]):
  */
 export function maxBatchAudioMinutes(profile: GpuProfile): number {
   const budget = MAX_WALLTIME_SEC / WALLTIME_MARGIN - profile.startupSec;
-  return Math.max(1, budget / profile.secPerAudioMinute);
+  return Math.max(1, budget / profile.sequentialSecPerAudioMinute);
 }
 
 /** Seconds to `HH:MM:SS`, the only format sbatch --time accepts unambiguously. */

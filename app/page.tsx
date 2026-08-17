@@ -12,7 +12,7 @@ import { SettingsPanel } from "@/components/workspace/settings-panel";
 import { ThemeToggle } from "@/components/workspace/theme-toggle";
 import { useLibrarySelection } from "@/hooks/use-library-selection";
 import { importProgress } from "@/lib/homeUi";
-import { GPU_PROFILES, estimateSeconds, formatDuration } from "@/lib/runtime/gpuProfiles";
+import { DCC_BATCH_SIZE, GPU_PROFILES, estimateSeconds, formatDuration } from "@/lib/runtime/gpuProfiles";
 import type {
   AppSettings,
   GenerationJob,
@@ -250,7 +250,7 @@ export default function Home() {
       settings.runtime === "dcc"
         ? (GPU_PROFILES[settings.gpuProfile] ?? GPU_PROFILES["fast-start"])
         : GPU_PROFILES["fast-start"];
-    const batchSize = settings.runtime === "dcc" ? 8 : 1;
+    const batchSize = settings.runtime === "dcc" ? DCC_BATCH_SIZE : 1;
 
     const durationOf = (trackId: string) => tracksById[trackId]?.durationMs;
     const knownDurations = [...selectedTrackIds].map(durationOf).filter(Boolean) as number[];
@@ -262,8 +262,9 @@ export default function Home() {
     const fill = (count: number) => Array.from({ length: Math.max(0, count) }, () => average);
     const selected = [...knownDurations, ...fill(selectedTrackIds.size - knownDurations.length)];
 
-    // Anything already queued or running has to clear before this batch starts,
-    // because the runtime drains one batch at a time.
+    // Anything already queued or running is ahead of this selection. With
+    // concurrent batches this is conservative (a second free GPU shortens it),
+    // so treat it as an upper bound.
     const backlogJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
     const backlog = backlogJobs.map((job) => durationOf(job.trackId) ?? average);
 

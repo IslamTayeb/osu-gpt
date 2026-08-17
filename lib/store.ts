@@ -17,6 +17,9 @@ export const defaultSettings: AppSettings = {
   loudnormEnabled: true,
   loudnormTargetLufs: -9,
   modelVersion: "v32",
+  // Two batches in flight when a second GPU is free; the queue degrades to a
+  // single serial stream on a busy cluster (see lib/runtime/queue.ts).
+  maxConcurrentBatches: 2,
 };
 
 const defaultStore: AppStore = {

@@ -69,6 +69,12 @@ function importIntoOsu(oszPath: string, jobId: string) {
 
 /** Copy finished beatmaps into the user's export folder and/or hand them to osu!. */
 export function exportArtifacts(job: GenerationJob, track: Track) {
+  // Streaming settles jobs mid-batch, and both the batch tail and the restart
+  // reconcile pass export completed jobs — this guard makes export once-only.
+  // Synchronous check-then-set, so it is race-free on the single event loop.
+  if (job.exportedAt) return;
+  setJobState(job.id, { exportedAt: new Date().toISOString() });
+
   const settings = readStore().settings;
   const exportDir = settings.exportDir;
 
@@ -132,42 +138,87 @@ export function createGenerationJob(input: {
 }
 
 /**
+ * Bounded concurrency for spotdl/yt-dlp/ffmpeg: enough to hide download
+ * latency, few enough not to look like a scraper. Shared between batch
+ * fetches and prefetch so the two together never exceed the cap.
+ */
+const AUDIO_CONCURRENCY = 3;
+let audioSlots = AUDIO_CONCURRENCY;
+const audioWaiters: (() => void)[] = [];
+
+async function withAudioSlot<T>(work: () => Promise<T>): Promise<T> {
+  if (audioSlots <= 0) await new Promise<void>((resolve) => audioWaiters.push(resolve));
+  audioSlots -= 1;
+  try {
+    return await work();
+  } finally {
+    audioSlots += 1;
+    audioWaiters.shift()?.();
+  }
+}
+
+/**
+ * Warm the audio cache for jobs still waiting in the queue while the current
+ * batch computes. Fire-and-forget: a failure here is swallowed because the
+ * authoritative fetch in runJobBatch reports it against the job properly.
+ */
+export function prefetchJobAudio(jobs: GenerationJob[]) {
+  const store = readStore();
+  for (const job of jobs) {
+    const track = store.tracks.find((candidate) => candidate.id === job.trackId);
+    if (!track) continue;
+    void withAudioSlot(() =>
+      ensureTrackAudio(track, (line) => appendLog(job.id, line), {
+        timeoutMs: Math.max(120_000, job.timeoutSec * 400),
+      }),
+    ).catch(() => {});
+  }
+}
+
+/**
  * Prepare audio for each job, then hand the whole group to the runtime. Batching
  * matters: the model load dominates a single map's cost, so N maps in one
  * cluster job is far cheaper than N cluster jobs.
  */
 export async function runJobBatch(jobs: GenerationJob[]) {
   const store = readStore();
-  const contexts: JobContext[] = [];
 
-  for (const job of jobs) {
-    const track = store.tracks.find((candidate) => candidate.id === job.trackId);
-    if (!track) {
-      setJobState(job.id, {
-        status: "failed",
-        error: "The track for this job is no longer in the library.",
-        finishedAt: new Date().toISOString(),
-      });
-      continue;
-    }
-    try {
-      const audio = await ensureTrackAudio(track, (line) => appendLog(job.id, line), {
-        timeoutMs: Math.max(120_000, job.timeoutSec * 400),
-      });
-      contexts.push({
-        job,
-        track,
-        audioPath: audio.path,
-        appendLog: (line) => appendLog(job.id, line),
-      });
-    } catch (error) {
-      setJobState(job.id, {
-        status: "failed",
-        error: error instanceof Error ? error.message : String(error),
-        finishedAt: new Date().toISOString(),
-      });
-    }
-  }
+  // Fetch all audio concurrently (bounded), keeping batch order stable and
+  // per-job failure isolation identical to the old serial loop.
+  const settled = await Promise.all(
+    jobs.map(async (job): Promise<JobContext | null> => {
+      const track = store.tracks.find((candidate) => candidate.id === job.trackId);
+      if (!track) {
+        setJobState(job.id, {
+          status: "failed",
+          error: "The track for this job is no longer in the library.",
+          finishedAt: new Date().toISOString(),
+        });
+        return null;
+      }
+      try {
+        const audio = await withAudioSlot(() =>
+          ensureTrackAudio(track, (line) => appendLog(job.id, line), {
+            timeoutMs: Math.max(120_000, job.timeoutSec * 400),
+          }),
+        );
+        return {
+          job,
+          track,
+          audioPath: audio.path,
+          appendLog: (line) => appendLog(job.id, line),
+        };
+      } catch (error) {
+        setJobState(job.id, {
+          status: "failed",
+          error: error instanceof Error ? error.message : String(error),
+          finishedAt: new Date().toISOString(),
+        });
+        return null;
+      }
+    }),
+  );
+  const contexts: JobContext[] = settled.filter((ctx): ctx is JobContext => ctx !== null);
 
   if (contexts.length === 0) return;
 

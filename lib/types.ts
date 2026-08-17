@@ -97,6 +97,22 @@ export type GenerationJob = {
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
+  /** Set the first time artifacts are exported/imported, so a job streamed
+   *  down mid-batch is not exported again when the batch (or a restart's
+   *  reconcile pass) finishes. */
+  exportedAt?: string;
+  /** The cluster's per-item result record (generate seconds, resolved
+   *  precision, seed), kept for benchmarking — slurm.log mirroring is lossy. */
+  clusterResult?: {
+    seconds?: number;
+    precision?: string;
+    attnImplementation?: string;
+    seed?: number;
+    /** Actual star rating of the generated map (rosu-pp), vs the requested
+     *  one — the difficulty argument only conditions the model. */
+    stars?: number;
+    requestedDifficulty?: number;
+  };
 };
 
 export type SpotifyImportStatus = {
@@ -122,6 +138,10 @@ export type AppSettings = {
   loudnormEnabled: boolean;
   loudnormTargetLufs: number;
   modelVersion: ModelVersion;
+  /** How many Slurm batches may run at once (1–4). Above 1, extra batches
+   *  are dispatched only when another free GPU actually exists at that
+   *  moment, so fanning out never means queueing behind ourselves. */
+  maxConcurrentBatches?: number;
   /** Last-used advanced generation params, restored on load. */
   generationDefaults?: GeneratorParams;
   setupCompletedAt?: string;

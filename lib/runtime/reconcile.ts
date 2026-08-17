@@ -37,6 +37,10 @@ export function reconcileOnBoot() {
         if (finished?.status === "completed") exportArtifacts(finished, track);
       })
       .catch((error: unknown) => {
+        // Streaming may have settled this job mid-poll before the poll loop
+        // itself died; a terminal state must not be overwritten.
+        const current = readStore().jobs.find((candidate) => candidate.id === job.id);
+        if (current?.finishedAt) return;
         setJobState(job.id, {
           status: "failed",
           error: `Lost track of this job after a restart: ${

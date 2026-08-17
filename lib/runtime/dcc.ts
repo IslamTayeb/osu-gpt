@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { FALLBACK_TARGET, loadPin, parseGpuAvail, Pin } from "./dccConfig";
 import {
+  DCC_BATCH_SIZE,
   DEFAULT_GPU_PROFILE,
   GPU_PROFILES,
   GpuProfileId,
@@ -10,7 +11,7 @@ import {
 } from "./gpuProfiles";
 import { buildGeneratorParams } from "../generatorConfig";
 
-import { collectArtifacts, setJobState } from "../jobs";
+import { collectArtifacts, exportArtifacts, setJobState } from "../jobs";
 import { readStore } from "../store";
 import { DccJobMeta, GenerationJob } from "../types";
 import { rsyncDown, rsyncUp, ssh, sshReachable, shq } from "./ssh";
@@ -19,29 +20,62 @@ import { GenerationRuntime, JobContext } from "./types";
 /** Above this many pending jobs, a partition's "free" GPU is likely already claimed. */
 const QUEUE_CONGESTED = 25;
 
+/**
+ * Cards we picked in the last 90s. gpuavail's snapshot does not see a job that
+ * was just submitted (or is still mid-sbatch), so concurrent batches would all
+ * "find" the same lone free card. Subtracting recent picks keeps them apart.
+ */
+const RECENT_PICK_TTL_MS = 90_000;
+const recentPicks: { partition: string; gres: string; at: number }[] = [];
+
+/** Serializes the pick-GPU → sbatch window across concurrent batches. */
+let submitChain: Promise<unknown> = Promise.resolve();
+
+function notePick(target: { partition: string; gres: string }) {
+  const cutoff = Date.now() - RECENT_PICK_TTL_MS;
+  while (recentPicks.length > 0 && recentPicks[0].at < cutoff) recentPicks.shift();
+  recentPicks.push({ ...target, at: Date.now() });
+}
+
+async function readGpuAvailability(host: string) {
+  const output = await ssh(
+    host,
+    "gpuavail -m -p gpu-common 2>/dev/null; echo ::SPLIT::; gpuavail -m -p scavenger-gpu 2>/dev/null; " +
+      "echo ::SPLIT::; squeue -p gpu-common --states=PD -h | wc -l; " +
+      "squeue -p scavenger-gpu --states=PD -h | wc -l",
+    { timeoutMs: 30_000 },
+  );
+  const [common, scavenger, queues] = output.split("::SPLIT::");
+  const byPartition: Record<string, Map<string, number>> = {
+    "gpu-common": parseGpuAvail(common ?? ""),
+    "scavenger-gpu": parseGpuAvail(scavenger ?? ""),
+  };
+  const [commonPending = 0, scavengerPending = 0] = (queues ?? "")
+    .split("\n")
+    .map((line) => Number(line.trim()))
+    .filter((value) => Number.isFinite(value));
+
+  const cutoff = Date.now() - RECENT_PICK_TTL_MS;
+  for (const pick of recentPicks) {
+    if (pick.at < cutoff) continue;
+    const counts = byPartition[pick.partition];
+    const current = counts?.get(pick.gres);
+    if (counts && current !== undefined) counts.set(pick.gres, current - 1);
+  }
+
+  return {
+    byPartition,
+    pending: {
+      "gpu-common": commonPending,
+      "scavenger-gpu": scavengerPending,
+    } as Record<string, number>,
+  };
+}
+
 async function pickTarget(host: string, profileId: GpuProfileId, log: (line: string) => void) {
   const profile = GPU_PROFILES[profileId] ?? GPU_PROFILES[DEFAULT_GPU_PROFILE];
   try {
-    const output = await ssh(
-      host,
-      "gpuavail -m -p gpu-common 2>/dev/null; echo ::SPLIT::; gpuavail -m -p scavenger-gpu 2>/dev/null; " +
-        "echo ::SPLIT::; squeue -p gpu-common --states=PD -h | wc -l; " +
-        "squeue -p scavenger-gpu --states=PD -h | wc -l",
-      { timeoutMs: 30_000 },
-    );
-    const [common, scavenger, queues] = output.split("::SPLIT::");
-    const byPartition: Record<string, Map<string, number>> = {
-      "gpu-common": parseGpuAvail(common ?? ""),
-      "scavenger-gpu": parseGpuAvail(scavenger ?? ""),
-    };
-    const [commonPending = 0, scavengerPending = 0] = (queues ?? "")
-      .split("\n")
-      .map((line) => Number(line.trim()))
-      .filter((value) => Number.isFinite(value));
-    const pending: Record<string, number> = {
-      "gpu-common": commonPending,
-      "scavenger-gpu": scavengerPending,
-    };
+    const { byPartition, pending } = await readGpuAvailability(host);
 
     // gpuavail is a snapshot and races with everyone else's submissions, so a
     // "free" GPU on a partition with a deep backlog often means queueing behind
@@ -62,7 +96,7 @@ async function pickTarget(host: string, profileId: GpuProfileId, log: (line: str
       return chosen;
     }
     log(
-      `No free GPUs right now — queueing on gpu-common 2080 behind ${commonPending} jobs.`,
+      `No free GPUs right now — queueing on gpu-common 2080 behind ${pending["gpu-common"]} jobs.`,
     );
   } catch (error) {
     log(
@@ -73,8 +107,37 @@ async function pickTarget(host: string, profileId: GpuProfileId, log: (line: str
   return FALLBACK_TARGET;
 }
 
+/**
+ * The queue's fan-out gate: is a target card (or the fallback 2080) free right
+ * now, after discounting our own recent submissions? Errs on "no" — dispatching
+ * a second batch onto a busy cluster would just queue it behind the first.
+ */
+let freeTargetCache: { at: number; profileId: GpuProfileId; free: boolean } | null = null;
+
+export async function hasFreeTarget(profileId: GpuProfileId): Promise<boolean> {
+  const cached = freeTargetCache;
+  if (cached && cached.profileId === profileId && Date.now() - cached.at < 20_000) {
+    return cached.free;
+  }
+  const profile = GPU_PROFILES[profileId] ?? GPU_PROFILES[DEFAULT_GPU_PROFILE];
+  try {
+    const { byPartition } = await readGpuAvailability(loadPin().dcc.sshHost);
+    const free = [...profile.targets, FALLBACK_TARGET].some(
+      (candidate) => (byPartition[candidate.partition]?.get(candidate.gres) ?? 0) > 0,
+    );
+    freeTargetCache = { at: Date.now(), profileId, free };
+    return free;
+  } catch {
+    return false;
+  }
+}
+
 function buildManifest(contexts: JobContext[], remoteDir: string) {
   return {
+    // Songs decode concurrently through the driver's in-process server, whose
+    // batched graph decoder runs their windows as one full-width forward.
+    // Measured on the heterogeneous 8-song set: 36% faster than sequential.
+    concurrency: Math.min(8, contexts.length),
     items: contexts.map((ctx) => ({
       id: ctx.job.id,
       audio_path: `${remoteDir}/audio/${ctx.job.id}.mp3`,
@@ -116,8 +179,10 @@ function buildSbatch(options: {
 #SBATCH --account=${pin.dcc.account}
 #SBATCH --partition=${partition}
 #SBATCH --gres=gpu:${gres}:1
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=48G
+# GPU-bound workload: modest CPU/RAM asks backfill into scheduler gaps faster
+# and leave more of the shared node for everyone else.
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=24G
 #SBATCH --time=${options.walltime}
 #SBATCH --requeue
 #SBATCH --open-mode=append
@@ -129,12 +194,44 @@ export TOKENIZERS_PARALLELISM=false
 export OSUGPT_BATCH_MANIFEST=${remoteDir}/manifest.json
 cd ${pin.dcc.repo}
 echo "osugpt: host=$(hostname) gres=${gres} commit=$(git rev-parse --short HEAD)"
-python batch_inference.py -cn ${modelVersion}${gres.includes("2080") ? " precision=fp16" : ""}
+python batch_inference.py -cn ${modelVersion}${precisionOverride()}
 echo "osugpt: BATCH_DONE"
 `;
 }
 
-type ResultRecord = { id: string; status: "completed" | "failed"; error?: string; seconds: number };
+/**
+ * Precision policy lives in inference.py: bf16 where the card supports it,
+ * fp32 otherwise (fp16's numerics were never validated on this model, which is
+ * why upstream reverted its automatic fallback). OSUGPT_PRECISION exists only
+ * so benchmarks can force a value; leave it unset in normal use.
+ */
+function precisionOverride(): string {
+  const forced = process.env.OSUGPT_PRECISION;
+  return forced ? ` precision=${forced}` : "";
+}
+
+type ResultRecord = {
+  id: string;
+  status: "completed" | "failed";
+  error?: string;
+  seconds: number;
+  precision?: string;
+  attn_implementation?: string;
+  seed?: number;
+  stars?: number | null;
+  requested_difficulty?: number | null;
+};
+
+function clusterResultOf(result: ResultRecord) {
+  return {
+    seconds: result.seconds,
+    precision: result.precision,
+    attnImplementation: result.attn_implementation,
+    seed: result.seed,
+    stars: result.stars ?? undefined,
+    requestedDifficulty: result.requested_difficulty ?? undefined,
+  };
+}
 
 async function readResults(host: string, remoteDir: string): Promise<ResultRecord[]> {
   const raw = await ssh(
@@ -144,7 +241,18 @@ async function readResults(host: string, remoteDir: string): Promise<ResultRecor
   return raw
     .split("\n")
     .filter((line) => line.trim().startsWith("{"))
-    .map((line) => JSON.parse(line) as ResultRecord);
+    .flatMap((line) => {
+      try {
+        const record = JSON.parse(line) as ResultRecord;
+        // The driver also emits a "meta" header record (no id) and could be
+        // mid-append when we read: keep only complete per-item records.
+        return typeof record.id === "string" && typeof record.status === "string"
+          ? [record]
+          : [];
+      } catch {
+        return [];
+      }
+    });
 }
 
 /** Mirror the remote slurm log into each job's local log, tracking byte offsets. */
@@ -169,7 +277,7 @@ async function streamLogs(
 
 export const dccRuntime: GenerationRuntime = {
   id: "dcc",
-  batchSize: 8,
+  batchSize: DCC_BATCH_SIZE,
 
   async checkReady() {
     const pin = loadPin();
@@ -199,7 +307,6 @@ export const dccRuntime: GenerationRuntime = {
     const remoteDir = `${pin.dcc.workDir}/jobs/${batchId}`;
     const log = (line: string) => contexts.forEach((ctx) => ctx.appendLog(line));
 
-    const target = await pickTarget(host, readStore().settings.gpuProfile, log);
     await ssh(host, `mkdir -p ${shq(`${remoteDir}/audio`)} ${shq(`${remoteDir}/out`)}`);
 
     // Stage audio under the job id so the manifest paths are predictable.
@@ -225,22 +332,36 @@ export const dccRuntime: GenerationRuntime = {
       fs.rmSync(manifestPath, { force: true });
     }
 
-    const settings = readStore().settings;
-    const profile = GPU_PROFILES[settings.gpuProfile] ?? GPU_PROFILES[DEFAULT_GPU_PROFILE];
-    const walltimeSec = walltimeSecFor(
-      profile,
-      contexts.map((ctx) => ctx.track.durationMs),
-    );
-    const script = buildSbatch({
-      pin,
-      partition: target.partition,
-      gres: target.gres,
-      remoteDir,
-      modelVersion: contexts[0].job.modelVersion || settings.modelVersion,
-      itemCount: contexts.length,
-      walltime: toSlurmWalltime(walltimeSec),
-    });
-    const slurmJobId = (await ssh(host, "sbatch --parsable", { input: script })).trim();
+    // Pick-and-submit is serialized across concurrent batches (uploads and
+    // polling above/below stay concurrent): two batches reading gpuavail at
+    // once would claim the same free card, and notePick only protects picks
+    // that have actually reached sbatch.
+    const submitted = submitChain
+      .catch(() => {})
+      .then(async () => {
+        const chosen = await pickTarget(host, readStore().settings.gpuProfile, log);
+
+        const settings = readStore().settings;
+        const profile = GPU_PROFILES[settings.gpuProfile] ?? GPU_PROFILES[DEFAULT_GPU_PROFILE];
+        const walltimeSec = walltimeSecFor(
+          profile,
+          contexts.map((ctx) => ctx.track.durationMs),
+        );
+        const script = buildSbatch({
+          pin,
+          partition: chosen.partition,
+          gres: chosen.gres,
+          remoteDir,
+          modelVersion: contexts[0].job.modelVersion || settings.modelVersion,
+          itemCount: contexts.length,
+          walltime: toSlurmWalltime(walltimeSec),
+        });
+        const id = (await ssh(host, "sbatch --parsable", { input: script })).trim();
+        notePick(chosen);
+        return { target: chosen, slurmJobId: id };
+      });
+    submitChain = submitted;
+    const { target, slurmJobId } = await submitted;
     log(`Submitted Slurm job ${slurmJobId} (${target.gres} on ${target.partition}).`);
 
     const meta = {
@@ -276,6 +397,54 @@ export const dccRuntime: GenerationRuntime = {
 
 const TERMINAL = /^(COMPLETED|FAILED|TIMEOUT|CANCELLED|OUT_OF_MEMORY|NODE_FAIL|DEADLINE)/;
 
+/**
+ * Download one finished item's outputs, mark the job terminal, and (on
+ * success) hand the map to osu!/the export folder immediately. Called from
+ * the poll loop as each result record appears, then again from finish() for
+ * anything that slipped through. Throws on download errors so the caller can
+ * retry on a later tick rather than marking the job failed over a transient
+ * ssh hiccup.
+ */
+async function settleItem(
+  host: string,
+  remoteDir: string,
+  ctx: JobContext,
+  result: ResultRecord,
+) {
+  const localDir = path.join(process.cwd(), ".data", "artifacts", ctx.job.id);
+  fs.mkdirSync(localDir, { recursive: true });
+
+  if (result.status === "completed") {
+    await rsyncDown(host, `${remoteDir}/out/${ctx.job.id}/`, `${localDir}/`);
+    const artifacts = collectArtifacts(ctx.job.id, localDir);
+    if (artifacts.length === 0) {
+      setJobState(ctx.job.id, {
+        status: "failed",
+        error: "The cluster reported success but produced no beatmap.",
+        finishedAt: new Date().toISOString(),
+      });
+      return;
+    }
+    setJobState(ctx.job.id, {
+      status: "completed",
+      artifacts,
+      finishedAt: new Date().toISOString(),
+      clusterResult: clusterResultOf(result),
+    });
+    // Export from the fresh store row (it now carries artifacts + exportedAt
+    // bookkeeping); ctx.job is a pre-submit snapshot.
+    const fresh = readStore().jobs.find((job) => job.id === ctx.job.id);
+    if (fresh?.status === "completed") exportArtifacts(fresh, ctx.track);
+  } else {
+    setJobState(ctx.job.id, {
+      status: "failed",
+      error: result.error ?? "The cluster reported failure for this map.",
+      finishedAt: new Date().toISOString(),
+      clusterResult: clusterResultOf(result),
+    });
+  }
+}
+
 async function pollUntilDone(
   host: string,
   remoteDir: string,
@@ -286,6 +455,10 @@ async function pollUntilDone(
   // reading job.dcc back off it would lose the Slurm id and reset the log offset.
   const slurmJobId = meta.slurmJobId;
   let started = false;
+  // Items already downloaded+settled this invocation. Ids are added only after
+  // settleItem succeeds, so a transient rsync failure retries next tick, and
+  // finish() reconciles whatever never made it.
+  const settled = new Set<string>();
 
   for (;;) {
     await new Promise((resolve) => setTimeout(resolve, 10_000));
@@ -334,6 +507,22 @@ async function pollUntilDone(
           });
         }
       }
+      // Stream finished maps down as their records appear, so the first song
+      // lands in osu! while the rest of the batch is still generating.
+      const results = await readResults(host, remoteDir).catch(() => [] as ResultRecord[]);
+      for (const result of results) {
+        if (settled.has(result.id)) continue;
+        const ctx = contexts.find((candidate) => candidate.job.id === result.id);
+        if (!ctx) continue;
+        try {
+          await settleItem(host, remoteDir, ctx, result);
+          settled.add(result.id);
+        } catch (error) {
+          ctx.appendLog(
+            `Will retry artifact download: ${error instanceof Error ? error.message : error}`,
+          );
+        }
+      }
       continue;
     }
 
@@ -344,6 +533,11 @@ async function pollUntilDone(
   }
 }
 
+/**
+ * Reconcile after the Slurm job ends: settle anything the streaming path did
+ * not (items that finished between the last poll and termination, download
+ * retries, or a whole batch when resuming after a restart), and fail the rest.
+ */
 async function finish(
   host: string,
   remoteDir: string,
@@ -353,29 +547,17 @@ async function finish(
 ) {
   const results = await readResults(host, remoteDir).catch(() => [] as ResultRecord[]);
   const byId = new Map(results.map((r) => [r.id, r]));
+  const currentJobs = new Map(readStore().jobs.map((job) => [job.id, job]));
 
   for (const ctx of contexts) {
-    const result = byId.get(ctx.job.id);
-    const localDir = path.join(process.cwd(), ".data", "artifacts", ctx.job.id);
-    fs.mkdirSync(localDir, { recursive: true });
+    const current = currentJobs.get(ctx.job.id);
+    // Already settled by the streaming path (or a concurrent reconcile).
+    if (current?.finishedAt) continue;
 
-    if (result?.status === "completed") {
+    const result = byId.get(ctx.job.id);
+    if (result) {
       try {
-        await rsyncDown(host, `${remoteDir}/out/${ctx.job.id}/`, `${localDir}/`);
-        const artifacts = collectArtifacts(ctx.job.id, localDir);
-        if (artifacts.length === 0) {
-          setJobState(ctx.job.id, {
-            status: "failed",
-            error: "The cluster reported success but produced no beatmap.",
-            finishedAt: new Date().toISOString(),
-          });
-          continue;
-        }
-        setJobState(ctx.job.id, {
-          status: "completed",
-          artifacts,
-          finishedAt: new Date().toISOString(),
-        });
+        await settleItem(host, remoteDir, ctx, result);
       } catch (error) {
         setJobState(ctx.job.id, {
           status: "failed",
@@ -386,7 +568,7 @@ async function finish(
     } else {
       setJobState(ctx.job.id, {
         status: "failed",
-        error: result?.error ?? `Slurm job ended as ${state}${reason ? ` (${reason})` : ""}.`,
+        error: `Slurm job ended as ${state}${reason ? ` (${reason})` : ""}.`,
         finishedAt: new Date().toISOString(),
       });
     }

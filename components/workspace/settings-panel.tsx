@@ -119,6 +119,29 @@ export function SettingsPanel({ settings, onSave, firstRun }: Props) {
       <details className="advanced">
         <summary>Advanced settings</summary>
         <div className="advanced__body">
+          {draft.runtime === "dcc" ? (
+            <label className="field">
+              <span className="field__label">Cluster jobs at once</span>
+              <select
+                className="ui-select"
+                value={draft.maxConcurrentBatches ?? 2}
+                onChange={(event) =>
+                  setDraft({ ...draft, maxConcurrentBatches: Number(event.target.value) })
+                }
+              >
+                {[1, 2, 3, 4].map((n) => (
+                  <option key={n} value={n}>
+                    {n === 1 ? "1 — one batch at a time" : `${n} — when ${n} GPUs are free`}
+                  </option>
+                ))}
+              </select>
+              <span className="field__hint">
+                Extra batches launch only when another GPU is actually free, so more is never
+                slower.
+              </span>
+            </label>
+          ) : null}
+
           <label className="field">
             <span className="field__label">Also save .osz to a folder</span>
             <Input
