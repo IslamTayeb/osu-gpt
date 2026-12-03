@@ -11,6 +11,7 @@ type SpotifyImage = { url: string };
 
 type SavedTracksResponse = {
   items: Array<{
+    added_at: string;
     track: {
       id: string;
       name: string;
@@ -49,6 +50,7 @@ function asTrack(input: {
   isrc?: string;
   source: "liked";
   sourceLabel: string;
+  addedAt?: string;
 }): Track {
   return {
     id: `${input.providerTrackId}:${input.source}:${input.sourceLabel}`,
@@ -64,6 +66,7 @@ function asTrack(input: {
     source: input.source,
     sourceLabel: input.sourceLabel,
     importedAt: new Date().toISOString(),
+    addedAt: input.addedAt,
   };
 }
 
@@ -99,6 +102,7 @@ export async function importSpotifyLibraryWithProgress(
           isrc: t.external_ids?.isrc,
           source: "liked",
           sourceLabel: "Liked Songs",
+          addedAt: row.added_at,
         }),
       );
       importedCount += 1;

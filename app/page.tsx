@@ -222,7 +222,7 @@ export default function Home() {
             Object.fromEntries((d.profiles ?? []).map((p) => [p.id, p.expectedWaitSec])),
           ),
         )
-        .catch(() => {});
+        .catch(() => { });
     void load();
     const timer = setInterval(load, 60_000);
     return () => clearInterval(timer);
@@ -293,15 +293,32 @@ export default function Home() {
     };
   }, [settings, selectedTrackIds, tracksById, jobs, waitSecByProfile]);
 
+  const stopPreview = useCallback(() => {
+    const audio = audioRef.current;
+    if (audio) {
+      // Detach handlers before killing the element: aborting a still-loading
+      // Audio fires error/abort callbacks that would clobber whatever plays
+      // next (a stale onerror once toasted "no preview" for the wrong track).
+      audio.onplaying = null;
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      // Dropping src aborts the in-flight download, not just playback.
+      audio.removeAttribute("src");
+      audio.load();
+      audioRef.current = null;
+    }
+    setPlayingTrackId(null);
+    setPreviewLoading(false);
+  }, []);
+
   const togglePreview = useCallback(
     (track: Track) => {
       if (playingTrackId === track.id) {
-        audioRef.current?.pause();
-        setPlayingTrackId(null);
-        setPreviewLoading(false);
+        stopPreview();
         return;
       }
-      audioRef.current?.pause();
+      stopPreview();
       const audio = new Audio(`/api/previews/${encodeURIComponent(track.id)}`);
       // `playing` fires when sound actually starts; until then the row shows a
       // spinner instead of a pause icon it can't honour yet.
@@ -314,14 +331,23 @@ export default function Home() {
       };
       audioRef.current = audio;
       void audio.play().catch(() => {
+        // stopPreview aborts play() too; only a rejection from the audio that
+        // is still current means this track actually failed to start.
+        if (audioRef.current !== audio) return;
         setPlayingTrackId(null);
         setPreviewLoading(false);
       });
       setPlayingTrackId(track.id);
       setPreviewLoading(true);
     },
-    [playingTrackId],
+    [playingTrackId, stopPreview],
   );
+
+  // Typing a new search or switching scope abandons the list the preview came
+  // from; without this, a track still buffering there starts playing later.
+  useEffect(() => {
+    stopPreview();
+  }, [query, scope, stopPreview]);
 
   useEffect(() => () => audioRef.current?.pause(), []);
 

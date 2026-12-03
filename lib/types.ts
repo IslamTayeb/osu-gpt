@@ -53,6 +53,10 @@ export type Track = {
   source: "liked" | "playlist" | "library" | "search";
   sourceLabel: string;
   importedAt: string;
+  /** When the user liked/saved the track on Spotify (`added_at`). Absent on
+   *  tracks imported before this field existed and on search picks, which
+   *  fall back to importedAt for ordering. */
+  addedAt?: string;
 };
 
 export type Artifact = {

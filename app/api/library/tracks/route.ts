@@ -68,9 +68,13 @@ export async function GET(request: NextRequest) {
     store.jobs.filter((job) => job.status === "completed").map((job) => job.trackId),
   );
 
-  const filteredTracks = store.tracks.filter((track) =>
-    filterTrack(track, { query, provider, source, match }, completedTrackIds),
-  );
+  // Most recently liked first. Tracks from before addedAt existed (and search
+  // picks, which were never "liked") fall back to importedAt; ties keep store
+  // order, which is already Spotify's newest-first for a fresh import.
+  const likedAt = (track: Track) => Date.parse(track.addedAt ?? track.importedAt) || 0;
+  const filteredTracks = store.tracks
+    .filter((track) => filterTrack(track, { query, provider, source, match }, completedTrackIds))
+    .sort((a, b) => likedAt(b) - likedAt(a));
 
   const total = filteredTracks.length;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
